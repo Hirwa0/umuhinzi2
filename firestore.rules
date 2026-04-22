@@ -1,0 +1,135 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isVerifiedUser() { return isSignedIn() && request.auth.token.email_verified == true; }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt'])
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 100
+        && (data.get('email', '') == '' || (data.email is string && data.email.size() <= 100))
+        && data.createdAt is string
+        && (data.get('language', '') == '' || data.language is string)
+        && (data.get('theme', '') == '' || data.theme is string)
+        && (data.get('notificationsEnabled', true) is bool);
+    }
+
+    function isValidChatSession(data) {
+      return data.keys().hasAll(['userId', 'title', 'lastMessage', 'createdAt', 'updatedAt'])
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() <= 200;
+    }
+
+    function isValidPost(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'authorPhoto', 'content', 'likes', 'createdAt'])
+        && data.authorUid == request.auth.uid
+        && data.content is string && data.content.size() <= 2000
+        && data.likes is number;
+    }
+
+    function isValidLike(data) {
+      return data.keys().hasAll(['uid', 'createdAt'])
+        && data.uid == request.auth.uid
+        && data.createdAt is string;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'authorPhoto', 'content', 'createdAt'])
+        && data.authorUid == request.auth.uid
+        && data.content is string && data.content.size() <= 1000;
+    }
+
+    function isValidRoomMessage(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'authorPhoto', 'content', 'createdAt'])
+        && data.authorUid == request.auth.uid
+        && data.content is string && data.content.size() <= 1000;
+    }
+
+    // --- Collection Routes ---
+
+    // Connection check
+    match /_system_/{docId} {
+      allow get: if true;
+    }
+
+    // SETTINGS (Global App Config - Read Only for Users)
+    match /settings/{settingId} {
+      allow read: if true;
+      allow write: if false; // System only
+    }
+
+    // USERS
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidUser(incoming());
+      
+      match /sessions/{sessionId} {
+        allow read, write: if isOwner(userId);
+        match /messages/{messageId} {
+          allow read, write: if isOwner(userId);
+        }
+      }
+    }
+
+    // NOTIFICATIONS
+    match /notifications/{notificationId} {
+      allow read: if isOwner(incoming().recipientUid) || isOwner(existing().recipientUid);
+      allow create: if isSignedIn(); // Can trigger notifications
+      allow update: if isOwner(existing().recipientUid); // Can mark as read
+      allow delete: if isOwner(existing().recipientUid);
+    }
+
+    // POSTS (Community Feed)
+    match /posts/{postId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidPost(incoming());
+      allow update: if isSignedIn() && (
+        (incoming().diff(existing()).affectedKeys().hasOnly(['likes'])) || // Liked/Unliked by anyone
+        (isOwner(existing().authorUid) && isValidPost(incoming())) // Edited by author
+      );
+      allow delete: if isOwner(existing().authorUid);
+
+      match /comments/{commentId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && isValidComment(incoming());
+        allow delete: if isOwner(existing().authorUid) || isOwner(get(/databases/$(database)/documents/posts/$(postId)).data.authorUid);
+      }
+
+      match /likes/{likedUserId} {
+        allow read: if isSignedIn();
+        allow create, update: if isOwner(likedUserId) && isValidLike(incoming());
+        allow delete: if isOwner(likedUserId);
+      }
+    }
+
+    // ROOMS (Private Discussion Groups)
+    match /rooms/{roomId} {
+      function isMember() { return isSignedIn() && request.auth.uid in existing().members; }
+      function isAdmin() { return isSignedIn() && request.auth.uid in existing().admins; }
+      function isPublic() { return existing().get('isPublic', false) == true; }
+
+      allow read: if isMember() || isPublic();
+      allow create: if isSignedIn();
+      allow update: if isMember() || (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['members', 'pendingUids', 'pendingApprovals']));
+      allow delete: if isAdmin() || isOwner(existing().creator);
+
+      match /messages/{messageId} {
+        allow read: if isMember();
+        allow create: if isMember() && isValidRoomMessage(incoming());
+        allow update, delete: if isOwner(existing().authorUid) || isAdmin();
+      }
+    }
+  }
+}
